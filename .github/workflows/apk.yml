@@ -1,0 +1,119 @@
+name: APK
+on: [workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.9' }
+      - name: Project
+        run: |
+          mkdir -p b/app/src/main/java/app/messenger b/app/src/main/res/drawable
+          cp icon-192.png b/app/src/main/res/drawable/icon.png
+          cd b
+          cat > settings.gradle <<'X'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          X
+          cat > app/build.gradle <<'X'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+            namespace 'app.messenger'
+            compileSdk 35
+            defaultConfig { applicationId 'app.messenger'; minSdk 26; targetSdk 34; versionCode 1; versionName '1' }
+          }
+          X
+          cat > app/src/main/AndroidManifest.xml <<'X'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <uses-permission android:name="android.permission.CAMERA"/>
+            <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+            <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS"/>
+            <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+            <uses-permission android:name="android.permission.VIBRATE"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA"/>
+            <application android:label="Мессенджер" android:icon="@drawable/icon" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTask" android:windowSoftInputMode="adjustResize" android:configChanges="orientation|screenSize|keyboardHidden|uiMode">
+                <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+              </activity>
+              <service android:name=".KeepService" android:foregroundServiceType="microphone|camera"/>
+            </application>
+          </manifest>
+          X
+          cat > app/src/main/java/app/messenger/KeepService.java <<'X'
+          package app.messenger;
+          import android.app.*; import android.content.*; import android.os.*;
+          public class KeepService extends Service {
+            public IBinder onBind(Intent i) { return null; }
+            public int onStartCommand(Intent i, int f, int id) {
+              getSystemService(NotificationManager.class).createNotificationChannel(new NotificationChannel("keep", "Работа в фоне", NotificationManager.IMPORTANCE_LOW));
+              Notification n = new Notification.Builder(this, "keep").setSmallIcon(R.drawable.icon).setContentTitle("Мессенджер на связи")
+                .setContentIntent(PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE)).build();
+              try {
+                if (Build.VERSION.SDK_INT >= 30) startForeground(1, n, 128 | (checkSelfPermission("android.permission.CAMERA") == 0 ? 64 : 0));
+                else startForeground(1, n);
+              } catch (Exception e) { stopSelf(); }
+              return START_NOT_STICKY;
+            }
+            public void onTaskRemoved(Intent i) { stopSelf(); }
+          }
+          X
+          cat > app/src/main/java/app/messenger/MainActivity.java <<'X'
+          package app.messenger;
+          import android.app.*; import android.content.*; import android.os.*; import android.net.Uri;
+          import android.webkit.*; import android.media.RingtoneManager; import android.media.AudioAttributes;
+          public class MainActivity extends Activity {
+            static final String URL = "__URL__";
+            WebView web; ValueCallback<Uri[]> pick;
+            protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              NotificationManager nm = getSystemService(NotificationManager.class);
+              nm.createNotificationChannel(new NotificationChannel("msg", "Сообщения", NotificationManager.IMPORTANCE_HIGH));
+              NotificationChannel c = new NotificationChannel("call", "Звонки", NotificationManager.IMPORTANCE_HIGH);
+              c.setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE), new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE).build());
+              c.enableVibration(true); c.setVibrationPattern(new long[]{0, 800, 500, 800});
+              nm.createNotificationChannel(c);
+              web = new WebView(this); web.setFitsSystemWindows(true); setContentView(web);
+              WebSettings s = web.getSettings();
+              s.setJavaScriptEnabled(true); s.setDomStorageEnabled(true); s.setMediaPlaybackRequiresUserGesture(false);
+              web.addJavascriptInterface(this, "App");
+              web.setWebViewClient(new WebViewClient() {
+                public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) { return !r.getUrl().toString().startsWith(URL); }
+              });
+              web.setWebChromeClient(new WebChromeClient() {
+                public void onPermissionRequest(PermissionRequest r) { if (URL.startsWith(r.getOrigin().toString())) r.grant(r.getResources()); else r.deny(); }
+                public boolean onShowFileChooser(WebView v, ValueCallback<Uri[]> cb, FileChooserParams p) {
+                  if (pick != null) pick.onReceiveValue(null);
+                  pick = cb; startActivityForResult(p.createIntent(), 2); return true;
+                }
+              });
+              requestPermissions(new String[]{"android.permission.RECORD_AUDIO", "android.permission.CAMERA", "android.permission.POST_NOTIFICATIONS"}, 1);
+              web.loadUrl(URL);
+            }
+            protected void onActivityResult(int req, int res, Intent d) {
+              if (req == 2 && pick != null) { pick.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(res, d)); pick = null; }
+            }
+            void keep() { if (checkSelfPermission("android.permission.RECORD_AUDIO") == 0) startForegroundService(new Intent(this, KeepService.class)); }
+            protected void onResume() { super.onResume(); keep(); getSystemService(NotificationManager.class).cancel(2); }
+            public void onBackPressed() { if (web.canGoBack()) web.goBack(); else moveTaskToBack(true); }
+            protected void onDestroy() { stopService(new Intent(this, KeepService.class)); web.destroy(); super.onDestroy(); }
+            @JavascriptInterface public void notify(String title, String text, boolean call) {
+              Notification n = new Notification.Builder(this, call ? "call" : "msg").setSmallIcon(R.drawable.icon).setContentTitle(title).setContentText(text)
+                .setAutoCancel(true).setCategory(call ? Notification.CATEGORY_CALL : Notification.CATEGORY_MESSAGE)
+                .setContentIntent(PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE)).build();
+              if (call) n.flags |= Notification.FLAG_INSISTENT;
+              getSystemService(NotificationManager.class).notify(call ? 2 : 3, n);
+            }
+            @JavascriptInterface public void cancel() { getSystemService(NotificationManager.class).cancel(2); }
+          }
+          X
+          sed -i "s#__URL__#https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/#" app/src/main/java/app/messenger/MainActivity.java
+      - run: cd b && gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with: { name: messenger-apk, path: b/app/build/outputs/apk/debug/app-debug.apk }
